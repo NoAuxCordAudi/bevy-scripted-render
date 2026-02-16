@@ -1,0 +1,13 @@
+[package]
+name = "bevy-scripted-render"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bevy = { version = "0.15", features = ["png"] }
+quick-xml = { version = "0.37", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+crossbeam-channel = "0.5"
+image = { version = "0.25", features = ["png"] }
