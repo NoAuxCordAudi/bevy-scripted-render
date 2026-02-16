@@ -47,6 +47,9 @@ pub enum Shape {
         matid: u32,
         anchor: [f32; 3],
     },
+    Glb {
+        path: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -152,6 +155,7 @@ fn parse_base_geometry(reader: &mut Reader<&[u8]>) -> Result<Shape> {
                     }
                     b"disk" => parse_disk(reader)?,
                     b"groundplane" => parse_ground_plane(reader)?,
+                    b"glb" => parse_glb(reader)?,
                     _ => {
                         skip_element(reader)?;
                         continue;
@@ -302,6 +306,27 @@ fn parse_ground_plane(reader: &mut Reader<&[u8]>) -> Result<Shape> {
     }
 
     Ok(Shape::GroundPlane { matid, anchor })
+}
+
+fn parse_glb(reader: &mut Reader<&[u8]>) -> Result<Shape> {
+    let mut path = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"path" => path = read_text_string(reader)?,
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"glb" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in glb: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(Shape::Glb {
+        path: path.trim().to_string(),
+    })
 }
 
 fn parse_static_instance(reader: &mut Reader<&[u8]>) -> Result<StaticInstance> {

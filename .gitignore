@@ -1,1 +1,4 @@
 /target
+*.glist
+*.png
+*.glb

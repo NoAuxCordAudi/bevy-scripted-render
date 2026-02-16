@@ -42,6 +42,14 @@ struct MainWorldReceiver(crossbeam_channel::Receiver<Vec<u8>>);
 #[derive(Resource)]
 struct FrameCount(u32);
 
+/// Whether all GLB assets are loaded (main world)
+#[derive(Resource)]
+pub struct GlbAssetsReady(pub bool);
+
+/// Extracted readiness flag (render world)
+#[derive(Resource)]
+struct RenderWorldAssetsReady(bool);
+
 /// Create the render target image
 pub fn create_render_target_image(
     width: u32,
@@ -81,7 +89,8 @@ impl Plugin for HeadlessCapturePlugin {
 
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(RenderWorldSender(sender));
-        render_app.add_systems(ExtractSchedule, extract_config);
+        render_app.insert_resource(RenderWorldAssetsReady(false));
+        render_app.add_systems(ExtractSchedule, (extract_config, extract_assets_ready));
         render_app.add_systems(Render, capture_frame.in_set(RenderSet::Cleanup));
     }
 }
@@ -97,9 +106,20 @@ fn extract_config(mut commands: Commands, config: Extract<Option<Res<HeadlessRen
     }
 }
 
+/// Extract GlbAssetsReady from main world to render world
+fn extract_assets_ready(
+    mut commands: Commands,
+    ready: Extract<Option<Res<GlbAssetsReady>>>,
+) {
+    if let Some(ready) = ready.as_ref() {
+        commands.insert_resource(RenderWorldAssetsReady(ready.0));
+    }
+}
+
 /// Capture system running in render world after rendering
 fn capture_frame(
     config: Option<Res<RenderWorldConfig>>,
+    assets_ready: Option<Res<RenderWorldAssetsReady>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -114,6 +134,12 @@ fn capture_frame(
         Some(c) => c,
         None => return,
     };
+
+    // Wait for GLB assets to be fully loaded before starting countdown
+    let ready = assets_ready.map(|r| r.0).unwrap_or(true);
+    if !ready {
+        return;
+    }
 
     state.frame_count += 1;
     if state.frame_count < 20 {
