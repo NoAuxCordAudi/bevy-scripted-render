@@ -1,8 +1,13 @@
 use bevy::asset::UntypedHandle;
 use bevy::prelude::*;
 use bevy::scene::SceneRoot;
+use bevy::solari::prelude::RaytracingMesh3d;
 
 use crate::glist::{GeometryList, RotationSpec, Shape, StaticInstance};
+
+/// Marker component for ground plane entities (excluded from camera framing)
+#[derive(Component)]
+pub struct GroundPlaneMarker;
 
 /// Color palette for material IDs
 const PALETTE: &[Color] = &[
@@ -82,6 +87,8 @@ pub fn build_scene(
                     ..default()
                 });
 
+                let is_ground = matches!(&obj.base_geometry, Shape::GroundPlane { .. });
+
                 for instance in &obj.instances {
                     let (mesh, base_transform) = shape_to_mesh(&obj.base_geometry, meshes);
                     let instance_transform = compute_instance_transform(instance);
@@ -92,11 +99,15 @@ pub fn build_scene(
                     max_bounds = max_bounds.max(pos + Vec3::splat(2.0));
                     has_objects = true;
 
-                    commands.spawn((
-                        Mesh3d(mesh),
+                    let mut entity = commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        RaytracingMesh3d(mesh),
                         MeshMaterial3d(material.clone()),
                         final_transform,
                     ));
+                    if is_ground {
+                        entity.insert(GroundPlaneMarker);
+                    }
                 }
             }
         }
@@ -130,9 +141,10 @@ pub fn build_scene(
     ));
 
     // Ambient light
-    commands.insert_resource(AmbientLight {
+    commands.insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 300.0,
+        affects_lightmapped_meshes: true,
     });
 
     SceneInfo {
@@ -153,6 +165,16 @@ fn shape_matid(shape: &Shape) -> u32 {
     }
 }
 
+/// Create a mesh with generated tangents (required by Solari pathtracer)
+fn mesh_with_tangents(mesh: Mesh) -> Mesh {
+    mesh.with_generated_tangents().unwrap_or_else(|e| {
+        warn!("Failed to generate tangents: {e}. Using mesh without tangents.");
+        // Return original by reconstructing -- with_generated_tangents consumed it,
+        // so we can't recover. This path shouldn't be hit for standard primitives.
+        panic!("Tangent generation failed for primitive mesh: {e}");
+    })
+}
+
 fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Mesh>, Transform) {
     match shape {
         Shape::Box { lower, upper, .. } => {
@@ -162,14 +184,14 @@ fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Me
             let max = lower_v.max(upper_v);
             let size = max - min;
             let center = (min + max) * 0.5;
-            let mesh = meshes.add(Cuboid::new(size.x, size.y, size.z));
+            let mesh = meshes.add(mesh_with_tangents(Cuboid::new(size.x, size.y, size.z).into()));
             (mesh, Transform::from_translation(center))
         }
         Shape::Sphere {
             center, radius, ..
         } => {
             let center_v = zup_to_yup(*center);
-            let mesh = meshes.add(Sphere::new(*radius));
+            let mesh = meshes.add(mesh_with_tangents(Sphere::new(*radius).into()));
             (mesh, Transform::from_translation(center_v))
         }
         Shape::Cylinder {
@@ -182,7 +204,7 @@ fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Me
             let b = zup_to_yup(*point_b);
             let height = (b - a).length();
             let midpoint = (a + b) * 0.5;
-            let mesh = meshes.add(Cylinder::new(*radius, height));
+            let mesh = meshes.add(mesh_with_tangents(Cylinder::new(*radius, height).into()));
 
             // Bevy cylinder is along Y-axis by default
             let direction = (b - a).normalize_or_zero();
@@ -205,7 +227,7 @@ fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Me
         } => {
             let center_v = zup_to_yup(*center);
             let normal_v = zup_to_yup(*normal).normalize_or_zero();
-            let mesh = meshes.add(Circle::new(*radius));
+            let mesh = meshes.add(mesh_with_tangents(Circle::new(*radius).into()));
 
             let rotation = if normal_v.length_squared() > 0.0 {
                 Quat::from_rotation_arc(Vec3::Z, normal_v)
@@ -220,7 +242,9 @@ fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Me
         }
         Shape::GroundPlane { anchor, .. } => {
             let anchor_v = zup_to_yup(*anchor);
-            let mesh = meshes.add(Plane3d::default().mesh().size(200.0, 200.0));
+            let mesh = meshes.add(mesh_with_tangents(
+                Plane3d::default().mesh().size(200.0, 200.0).build(),
+            ));
             (mesh, Transform::from_translation(anchor_v))
         }
         Shape::Glb { .. } => unreachable!("GLB shapes are handled separately"),

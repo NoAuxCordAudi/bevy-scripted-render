@@ -5,10 +5,16 @@ mod scene;
 use anyhow::Result;
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::asset::UntypedHandle;
+use bevy::camera::{CameraMainTextureUsages, ImageRenderTarget, RenderTarget};
 use bevy::prelude::*;
-use bevy::render::camera::RenderTarget;
-use bevy::winit::WinitPlugin;
+use bevy::render::render_resource::TextureUsages;
+use bevy::solari::pathtracer::{Pathtracer, PathtracingPlugin};
+use bevy::mesh::Indices;
+use bevy::camera::primitives::Aabb;
+use bevy::solari::prelude::RaytracingMesh3d;
+use bevy::solari::SolariPlugins;
 use bevy::window::{ExitCondition, WindowPlugin};
+use bevy::winit::WinitPlugin;
 use clap::Parser;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,6 +37,10 @@ struct Cli {
     /// Image height in pixels
     #[arg(long, default_value_t = 1080)]
     height: u32,
+
+    /// Number of path tracing samples per pixel
+    #[arg(long, default_value_t = 1)]
+    samples: u32,
 }
 
 /// Resource holding the parsed GLIST scene and CLI config
@@ -40,12 +50,17 @@ struct SceneConfig {
     output: String,
     width: u32,
     height: u32,
+    samples: u32,
 }
 
 #[derive(Resource, Default)]
 struct GlbLoadTracker {
     handles: Vec<UntypedHandle>,
 }
+
+/// Tracks whether at least one GLB mesh has been tagged with RaytracingMesh3d
+#[derive(Resource, Default)]
+struct GlbMeshTagged(bool);
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -74,6 +89,7 @@ fn main() -> Result<()> {
         output: cli.output,
         width: cli.width,
         height: cli.height,
+        samples: cli.samples,
     };
 
     let asset_dir_str = asset_dir.to_string_lossy().to_string();
@@ -85,6 +101,7 @@ fn main() -> Result<()> {
                     primary_window: None,
                     exit_condition: ExitCondition::DontExit,
                     close_when_requested: false,
+                    ..default()
                 })
                 .set(ImagePlugin::default_nearest())
                 .set(AssetPlugin {
@@ -93,16 +110,26 @@ fn main() -> Result<()> {
                 })
                 .disable::<WinitPlugin>(),
         )
-        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
-            1.0 / 60.0,
-        )))
+        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO))
+        .add_plugins(SolariPlugins)
+        .add_plugins(PathtracingPlugin)
         .add_plugins(headless::HeadlessCapturePlugin)
         .insert_resource(config)
         .insert_resource(GlbLoadTracker::default())
+        .insert_resource(GlbMeshTagged::default())
+        .insert_resource(CameraRepositioned(false))
         .insert_resource(headless::GlbAssetsReady(false))
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, check_glb_assets_loaded)
+        .add_systems(
+            Update,
+            (
+                add_raytracing_to_glb_meshes,
+                check_glb_assets_loaded,
+                reposition_camera,
+            )
+                .chain(),
+        )
         .run();
 
     Ok(())
@@ -133,13 +160,23 @@ fn setup_scene(
     // Track pending GLB asset handles
     glb_tracker.handles = scene_info.pending_assets;
 
-    // Spawn camera with render target
+    // Spawn camera with pathtracer and render target
+    // Pathtracer requires Hdr automatically via #[require(Hdr)]
     commands.spawn((
         Camera3d::default(),
-        Camera {
-            target: RenderTarget::Image(image_handle.clone()),
-            ..default()
-        },
+        Camera::default(),
+        RenderTarget::Image(ImageRenderTarget {
+            handle: image_handle.clone(),
+            scale_factor: 1.0,
+        }),
+        Pathtracer::default(),
+        Msaa::Off,
+        CameraMainTextureUsages(
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC
+                | TextureUsages::STORAGE_BINDING,
+        ),
         Transform::from_translation(scene_info.camera_pos)
             .looking_at(scene_info.camera_target, Vec3::Y),
     ));
@@ -150,12 +187,58 @@ fn setup_scene(
         output_path: config.output.clone(),
         width: config.width,
         height: config.height,
+        samples: config.samples,
     });
+}
+
+/// Tag any entity that has Mesh3d but not RaytracingMesh3d.
+/// This catches meshes spawned by Bevy's SceneRoot instantiation for GLB files.
+/// Also fixes mesh attributes to be Solari-compatible (tangents, UVs, U32 indices).
+fn add_raytracing_to_glb_meshes(
+    mut commands: Commands,
+    query: Query<(Entity, &Mesh3d), Without<RaytracingMesh3d>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut tagged: ResMut<GlbMeshTagged>,
+) {
+    for (entity, mesh3d) in &query {
+        if let Some(mesh) = meshes.get_mut(&mesh3d.0) {
+            ensure_solari_compatible(mesh);
+        }
+        commands
+            .entity(entity)
+            .insert(RaytracingMesh3d(mesh3d.0.clone()));
+        tagged.0 = true;
+    }
+}
+
+/// Ensure a mesh has all vertex attributes required by Solari's pathtracer.
+fn ensure_solari_compatible(mesh: &mut Mesh) {
+    // Convert U16 indices to U32
+    if let Some(indices) = mesh.indices() {
+        if matches!(indices, Indices::U16(_)) {
+            let u32_indices: Vec<u32> = indices.iter().map(|i| i as u32).collect();
+            mesh.insert_indices(Indices::U32(u32_indices));
+        }
+    }
+
+    // Add dummy UV_0 if missing (required for tangent generation)
+    if mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_none() {
+        let vertex_count = mesh.count_vertices();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; vertex_count]);
+    }
+
+    // Generate tangents if missing
+    if mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_none() {
+        if let Err(e) = mesh.generate_tangents() {
+            warn!("Failed to generate tangents for GLB mesh: {e}");
+        }
+    }
 }
 
 fn check_glb_assets_loaded(
     asset_server: Res<AssetServer>,
     tracker: Res<GlbLoadTracker>,
+    tagged: Res<GlbMeshTagged>,
     mut ready: ResMut<headless::GlbAssetsReady>,
 ) {
     if ready.0 {
@@ -172,8 +255,59 @@ fn check_glb_assets_loaded(
         .iter()
         .all(|h| asset_server.is_loaded_with_dependencies(h));
 
-    if all_loaded {
-        println!("All GLB assets loaded");
+    if all_loaded && tagged.0 {
+        println!("All GLB assets loaded and meshes tagged for raytracing");
         ready.0 = true;
     }
+}
+
+/// Tracks whether the camera has been repositioned based on actual mesh AABBs.
+#[derive(Resource)]
+pub struct CameraRepositioned(pub bool);
+
+/// Reposition camera after GLB meshes are loaded, using actual mesh AABBs
+/// to compute world-space bounds instead of relying on the fixed estimate.
+fn reposition_camera(
+    ready: Res<headless::GlbAssetsReady>,
+    mut repositioned: ResMut<CameraRepositioned>,
+    aabb_query: Query<(&Aabb, &GlobalTransform), (With<Mesh3d>, Without<scene::GroundPlaneMarker>)>,
+    mut camera_query: Query<&mut Transform, With<Camera3d>>,
+) {
+    if repositioned.0 || !ready.0 {
+        return;
+    }
+
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    let mut found = false;
+
+    for (aabb, global_transform) in &aabb_query {
+        let world_center = global_transform.transform_point(Vec3::from(aabb.center));
+        let half = aabb.half_extents;
+        // Approximate world-space extents using scale
+        let scale = global_transform.compute_transform().scale;
+        let world_half = Vec3::new(half.x * scale.x, half.y * scale.y, half.z * scale.z);
+        min = min.min(world_center - world_half);
+        max = max.max(world_center + world_half);
+        found = true;
+    }
+
+    if !found {
+        repositioned.0 = true;
+        return;
+    }
+
+    let center = (min + max) * 0.5;
+    let extent = (max - min).length().max(5.0);
+    let camera_offset = Vec3::new(0.7, 0.5, 0.7).normalize() * extent * 1.2;
+    let camera_pos = center + camera_offset;
+
+    if let Ok(mut cam_transform) = camera_query.single_mut() {
+        *cam_transform = Transform::from_translation(camera_pos).looking_at(center, Vec3::Y);
+        println!(
+            "Camera repositioned to {:?}, looking at {:?} (extent: {:.1})",
+            camera_pos, center, extent
+        );
+    }
+    repositioned.0 = true;
 }

@@ -1,17 +1,20 @@
 use bevy::{
     app::AppExit,
+    asset::RenderAssetUsages,
     prelude::*,
     render::{
-        render_asset::{RenderAssetUsages, RenderAssets},
+        render_asset::RenderAssets,
         render_resource::{
-            BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, ImageCopyBuffer,
-            ImageDataLayout, Maintain, MapMode, TextureDimension, TextureFormat, TextureUsages,
+            BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, MapMode,
+            PollType, TexelCopyBufferInfo, TexelCopyBufferLayout, TextureDimension,
+            TextureFormat, TextureUsages,
         },
         renderer::{RenderDevice, RenderQueue},
         texture::GpuImage,
-        Extract, Render, RenderApp, RenderSet,
+        Extract, Render, RenderApp, RenderSystems,
     },
 };
+use std::time::Duration;
 
 /// Resource in main world: render config
 #[derive(Resource, Clone)]
@@ -20,6 +23,7 @@ pub struct HeadlessRenderConfig {
     pub output_path: String,
     pub width: u32,
     pub height: u32,
+    pub samples: u32,
 }
 
 /// Resource in render world: extracted config
@@ -28,6 +32,7 @@ struct RenderWorldConfig {
     image_handle: Handle<Image>,
     width: u32,
     height: u32,
+    samples: u32,
 }
 
 /// Channel sender in render world
@@ -46,9 +51,9 @@ struct FrameCount(u32);
 #[derive(Resource)]
 pub struct GlbAssetsReady(pub bool);
 
-/// Extracted readiness flag (render world)
+/// Extracted readiness flag (render world) — true when camera is repositioned
 #[derive(Resource)]
-struct RenderWorldAssetsReady(bool);
+struct RenderWorldSceneReady(bool);
 
 /// Create the render target image
 pub fn create_render_target_image(
@@ -89,9 +94,9 @@ impl Plugin for HeadlessCapturePlugin {
 
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(RenderWorldSender(sender));
-        render_app.insert_resource(RenderWorldAssetsReady(false));
-        render_app.add_systems(ExtractSchedule, (extract_config, extract_assets_ready));
-        render_app.add_systems(Render, capture_frame.in_set(RenderSet::Cleanup));
+        render_app.insert_resource(RenderWorldSceneReady(false));
+        render_app.add_systems(ExtractSchedule, (extract_config, extract_scene_ready));
+        render_app.add_systems(Render, capture_frame.in_set(RenderSystems::Cleanup));
     }
 }
 
@@ -102,24 +107,26 @@ fn extract_config(mut commands: Commands, config: Extract<Option<Res<HeadlessRen
             image_handle: config.image_handle.clone(),
             width: config.width,
             height: config.height,
+            samples: config.samples,
         });
     }
 }
 
-/// Extract GlbAssetsReady from main world to render world
-fn extract_assets_ready(
+/// Extract CameraRepositioned from main world to render world as the scene-ready gate.
+/// Frame counting only starts after GLB loading AND camera repositioning are complete.
+fn extract_scene_ready(
     mut commands: Commands,
-    ready: Extract<Option<Res<GlbAssetsReady>>>,
+    repositioned: Extract<Option<Res<crate::CameraRepositioned>>>,
 ) {
-    if let Some(ready) = ready.as_ref() {
-        commands.insert_resource(RenderWorldAssetsReady(ready.0));
+    if let Some(repositioned) = repositioned.as_ref() {
+        commands.insert_resource(RenderWorldSceneReady(repositioned.0));
     }
 }
 
 /// Capture system running in render world after rendering
 fn capture_frame(
     config: Option<Res<RenderWorldConfig>>,
-    assets_ready: Option<Res<RenderWorldAssetsReady>>,
+    scene_ready: Option<Res<RenderWorldSceneReady>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -135,14 +142,17 @@ fn capture_frame(
         None => return,
     };
 
-    // Wait for GLB assets to be fully loaded before starting countdown
-    let ready = assets_ready.map(|r| r.0).unwrap_or(true);
+    // Wait for scene to be fully ready (GLB loaded + camera repositioned)
+    let ready = scene_ready.map(|r| r.0).unwrap_or(true);
     if !ready {
         return;
     }
 
     state.frame_count += 1;
-    if state.frame_count < 20 {
+
+    // Wait warmup frames + samples for pathtracer accumulation
+    let required_frames = 20 + config.samples;
+    if state.frame_count < required_frames {
         return;
     }
 
@@ -169,9 +179,9 @@ fn capture_frame(
 
     encoder.copy_texture_to_buffer(
         gpu_image.texture.as_image_copy(),
-        ImageCopyBuffer {
+        TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: ImageDataLayout {
+            layout: TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_bytes_per_row),
                 rows_per_image: None,
@@ -193,7 +203,10 @@ fn capture_frame(
         let _ = tx.send(result);
     });
 
-    render_device.poll(Maintain::Wait);
+    let _ = render_device.poll(PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_secs(30)),
+    });
 
     if let Ok(Ok(())) = rx.recv() {
         let data = buffer_slice.get_mapped_range();
@@ -225,7 +238,7 @@ fn receive_and_save_image(
     receiver: Res<MainWorldReceiver>,
     config: Option<Res<HeadlessRenderConfig>>,
     mut frame_count: ResMut<FrameCount>,
-    mut exit: EventWriter<AppExit>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     frame_count.0 += 1;
 
@@ -237,7 +250,7 @@ fn receive_and_save_image(
     if let Ok(data) = receiver.0.try_recv() {
         info!("Saving render to {}", config.output_path);
         save_png(&data, config.width, config.height, &config.output_path);
-        exit.send(AppExit::Success);
+        exit.write(AppExit::Success);
     }
 }
 

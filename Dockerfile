@@ -27,7 +27,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   jq \
   nano \
   vim \
+  pkg-config \
+  libwayland-dev \
+  libudev-dev \
+  libxkbcommon-dev \
+  libasound2-dev \
+  libvulkan-dev \
+  libvulkan1 \
+  vulkan-tools \
+  libegl1 \
+  libxext6 \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Configure NVIDIA Vulkan ICD so the Vulkan loader can discover the GPU.
+# Use libEGL_nvidia.so.0 instead of libGLX_nvidia.so.0 because the GLX library
+# requires an X11 display to initialize Vulkan, which is unavailable in headless containers.
+RUN mkdir -p /usr/share/vulkan/icd.d && \
+    echo '{"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_nvidia.so.0", "api_version": "1.3.194"}}' \
+    > /usr/share/vulkan/icd.d/nvidia_icd.json
+
+# Tell wgpu to use the Vulkan backend explicitly
+ENV WGPU_BACKEND=vulkan
 
 ENV SHELL=/bin/bash
 
