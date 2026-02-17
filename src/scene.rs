@@ -28,7 +28,7 @@ fn color_for_matid(matid: u32) -> Color {
 }
 
 /// Convert a GLIST Z-up point (x, y, z) to Bevy Y-up (x, z, -y)
-fn zup_to_yup(p: [f32; 3]) -> Vec3 {
+pub fn zup_to_yup(p: [f32; 3]) -> Vec3 {
     Vec3::new(p[0], p[2], -p[1])
 }
 

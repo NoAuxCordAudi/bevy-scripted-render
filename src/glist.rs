@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::xml_helpers::*;
+
 /// Parsed GLIST scene
 #[derive(Debug)]
 pub struct GeometryList {
@@ -87,15 +89,6 @@ pub fn parse_glist(xml: &str) -> Result<GeometryList> {
     }
 
     Ok(GeometryList { objects })
-}
-
-fn get_attr(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == name.as_bytes() {
-            return String::from_utf8(attr.value.to_vec()).ok();
-        }
-    }
-    None
 }
 
 fn parse_object(reader: &mut Reader<&[u8]>, enabled: bool) -> Result<Object> {
@@ -378,133 +371,3 @@ fn parse_static_instance(reader: &mut Reader<&[u8]>) -> Result<StaticInstance> {
     Ok(inst)
 }
 
-/// Parse a point nested like: <wrapper><point><x>1</x><y>2</y><z>3</z></point></wrapper>
-fn parse_nested_point(reader: &mut Reader<&[u8]>, end_tag: &[u8]) -> Result<[f32; 3]> {
-    let mut point = [0.0f32; 3];
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"point" => point = parse_point_xyz(reader)?,
-                b"x" => point[0] = read_text_f32(reader)?,
-                b"y" => point[1] = read_text_f32(reader)?,
-                b"z" => point[2] = read_text_f32(reader)?,
-                _ => skip_element(reader)?,
-            },
-            Ok(Event::End(ref e)) if e.name().as_ref() == end_tag => return Ok(point),
-            Ok(Event::Eof) => return Ok(point),
-            Err(e) => return Err(anyhow::anyhow!("XML error in nested point: {}", e)),
-            _ => {}
-        }
-    }
-}
-
-/// Parse a cartesiantriple nested like: <wrapper><cartesiantriple><x>1</x><y>2</y><z>3</z></cartesiantriple></wrapper>
-fn parse_nested_triple(reader: &mut Reader<&[u8]>, end_tag: &[u8]) -> Result<[f32; 3]> {
-    let mut triple = [0.0f32; 3];
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"cartesiantriple" | b"point" => triple = parse_point_xyz(reader)?,
-                b"x" => triple[0] = read_text_f32(reader)?,
-                b"y" => triple[1] = read_text_f32(reader)?,
-                b"z" => triple[2] = read_text_f32(reader)?,
-                _ => skip_element(reader)?,
-            },
-            Ok(Event::End(ref e)) if e.name().as_ref() == end_tag => return Ok(triple),
-            Ok(Event::Eof) => return Ok(triple),
-            Err(e) => return Err(anyhow::anyhow!("XML error in nested triple: {}", e)),
-            _ => {}
-        }
-    }
-}
-
-fn parse_point_xyz(reader: &mut Reader<&[u8]>) -> Result<[f32; 3]> {
-    let mut point = [0.0f32; 3];
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"x" => point[0] = read_text_f32(reader)?,
-                b"y" => point[1] = read_text_f32(reader)?,
-                b"z" => point[2] = read_text_f32(reader)?,
-                _ => skip_element(reader)?,
-            },
-            Ok(Event::End(ref e))
-                if e.name().as_ref() == b"point"
-                    || e.name().as_ref() == b"cartesiantriple" =>
-            {
-                return Ok(point);
-            }
-            Ok(Event::Eof) => return Ok(point),
-            Err(e) => return Err(anyhow::anyhow!("XML error in point: {}", e)),
-            _ => {}
-        }
-    }
-}
-
-fn read_text_f32(reader: &mut Reader<&[u8]>) -> Result<f32> {
-    let text = read_text_string(reader)?;
-    text.trim()
-        .parse::<f32>()
-        .with_context(|| format!("failed to parse f32: '{}'", text))
-}
-
-fn read_text_u32(reader: &mut Reader<&[u8]>) -> Result<u32> {
-    let text = read_text_string(reader)?;
-    text.trim()
-        .parse::<u32>()
-        .with_context(|| format!("failed to parse u32: '{}'", text))
-}
-
-fn read_text_string(reader: &mut Reader<&[u8]>) -> Result<String> {
-    let mut text = String::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Text(e)) => {
-                text.push_str(&e.unescape().unwrap_or_default());
-            }
-            Ok(Event::End(_)) => return Ok(text),
-            Ok(Event::Eof) => return Ok(text),
-            Err(e) => return Err(anyhow::anyhow!("XML error reading text: {}", e)),
-            _ => {}
-        }
-    }
-}
-
-fn skip_element(reader: &mut Reader<&[u8]>) -> Result<()> {
-    let mut depth = 1u32;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(_)) => depth += 1,
-            Ok(Event::End(_)) => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(());
-                }
-            }
-            Ok(Event::Eof) => return Ok(()),
-            Err(e) => return Err(anyhow::anyhow!("XML error skipping element: {}", e)),
-            _ => {}
-        }
-    }
-}
-
-fn consume_until_end(reader: &mut Reader<&[u8]>, tag: &[u8]) -> Result<()> {
-    let mut depth = 1u32;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(_)) => depth += 1,
-            Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == tag && depth == 1 {
-                    return Ok(());
-                }
-                depth = depth.saturating_sub(1);
-            }
-            Ok(Event::Eof) => return Ok(()),
-            Err(e) => return Err(anyhow::anyhow!("XML error consuming until end: {}", e)),
-            _ => {}
-        }
-    }
-}

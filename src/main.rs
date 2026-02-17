@@ -1,6 +1,8 @@
 mod glist;
 mod headless;
 mod scene;
+mod sensor;
+mod xml_helpers;
 
 use anyhow::Result;
 use bevy::app::ScheduleRunnerPlugin;
@@ -41,6 +43,10 @@ struct Cli {
     /// Number of path tracing samples per pixel
     #[arg(long, default_value_t = 1)]
     samples: u32,
+
+    /// Sensor parameter XML file
+    #[arg(long)]
+    sensor: Option<String>,
 }
 
 /// Resource holding the parsed GLIST scene and CLI config
@@ -51,6 +57,7 @@ struct SceneConfig {
     width: u32,
     height: u32,
     samples: u32,
+    sensor: Option<sensor::SensorConfig>,
 }
 
 #[derive(Resource, Default)]
@@ -84,12 +91,41 @@ fn main() -> Result<()> {
         cli.input
     );
 
+    // Parse optional sensor file
+    let sensor_config = if let Some(ref sensor_path) = cli.sensor {
+        let sensor_xml = std::fs::read_to_string(sensor_path)
+            .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", sensor_path, e))?;
+        let sc = sensor::parse_sensor(&sensor_xml)?;
+        println!(
+            "Sensor: {}x{}, focal={:.1}mm, pitch={:.1}um, fov_y={:.2}deg",
+            sc.width,
+            sc.height,
+            sc.focal_length_mm,
+            sc.pixel_pitch_um,
+            sc.fov_y_radians().to_degrees()
+        );
+        Some(sc)
+    } else {
+        None
+    };
+
+    // Sensor overrides CLI for width/height/samples
+    let width = sensor_config.as_ref().map_or(cli.width, |s| s.width);
+    let height = sensor_config.as_ref().map_or(cli.height, |s| s.height);
+    let samples = sensor_config
+        .as_ref()
+        .and_then(|s| s.samples)
+        .unwrap_or(cli.samples);
+
+    let has_sensor = sensor_config.is_some();
+
     let config = SceneConfig {
         glist: glist_scene,
         output: cli.output,
-        width: cli.width,
-        height: cli.height,
-        samples: cli.samples,
+        width,
+        height,
+        samples,
+        sensor: sensor_config,
     };
 
     let asset_dir_str = asset_dir.to_string_lossy().to_string();
@@ -117,7 +153,7 @@ fn main() -> Result<()> {
         .insert_resource(config)
         .insert_resource(GlbLoadTracker::default())
         .insert_resource(GlbMeshTagged::default())
-        .insert_resource(CameraRepositioned(false))
+        .insert_resource(CameraRepositioned(has_sensor))
         .insert_resource(headless::GlbAssetsReady(false))
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
         .add_systems(Startup, setup_scene)
@@ -160,9 +196,24 @@ fn setup_scene(
     // Track pending GLB asset handles
     glb_tracker.handles = scene_info.pending_assets;
 
+    // Determine camera transform and optional projection from sensor config
+    let (cam_transform, cam_projection) = if let Some(ref sensor) = config.sensor {
+        let transform = sensor.to_camera_transform();
+        let projection = Projection::Perspective(PerspectiveProjection {
+            fov: sensor.fov_y_radians(),
+            aspect_ratio: sensor.aspect_ratio(),
+            ..default()
+        });
+        (transform, Some(projection))
+    } else {
+        let transform = Transform::from_translation(scene_info.camera_pos)
+            .looking_at(scene_info.camera_target, Vec3::Y);
+        (transform, None)
+    };
+
     // Spawn camera with pathtracer and render target
     // Pathtracer requires Hdr automatically via #[require(Hdr)]
-    commands.spawn((
+    let mut cam = commands.spawn((
         Camera3d::default(),
         Camera::default(),
         RenderTarget::Image(ImageRenderTarget {
@@ -177,9 +228,11 @@ fn setup_scene(
                 | TextureUsages::COPY_SRC
                 | TextureUsages::STORAGE_BINDING,
         ),
-        Transform::from_translation(scene_info.camera_pos)
-            .looking_at(scene_info.camera_target, Vec3::Y),
+        cam_transform,
     ));
+    if let Some(projection) = cam_projection {
+        cam.insert(projection);
+    }
 
     // Insert headless render config
     commands.insert_resource(headless::HeadlessRenderConfig {
