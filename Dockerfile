@@ -102,5 +102,7 @@ USER $USERNAME
 
 
 # Install Claude
-RUN curl -fsSL https://claude.ai/install.sh | bash
-RUN echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+RUN curl -fsSL -o /tmp/claude-install.sh https://claude.ai/install.sh && \
+  bash /tmp/claude-install.sh && \
+  rm -f /tmp/claude-install.sh
+ENV PATH="/home/$USERNAME/.local/bin:${PATH}"
