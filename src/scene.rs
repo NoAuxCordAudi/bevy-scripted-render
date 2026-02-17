@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy::scene::SceneRoot;
 use bevy::solari::prelude::RaytracingMesh3d;
 
-use crate::glist::{GeometryList, RotationSpec, Shape, StaticInstance};
+use crate::glist::{ColorRgb, GeometryList, LightDef, LightKind, RotationSpec, Shape, StaticInstance};
 
 /// Marker component for ground plane entities (excluded from camera framing)
 #[derive(Component)]
@@ -125,27 +125,35 @@ pub fn build_scene(
     let camera_offset = Vec3::new(0.7, 0.5, 0.7).normalize() * extent * 1.5;
     let camera_pos = center + camera_offset;
 
-    // Directional light (sun-like)
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 10000.0,
-            shadows_enabled: true,
-            ..default()
-        },
-        Transform::from_rotation(Quat::from_euler(
-            EulerRot::XYZ,
-            -std::f32::consts::FRAC_PI_4,
-            std::f32::consts::FRAC_PI_4,
-            0.0,
-        )),
-    ));
-
-    // Ambient light
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::WHITE,
-        brightness: 300.0,
-        affects_lightmapped_meshes: true,
-    });
+    // Lights: use GLIST-defined lights if any enabled, otherwise hardcoded defaults
+    let has_enabled_lights = glist.lights.iter().any(|l| l.enabled);
+    if has_enabled_lights {
+        for light_def in &glist.lights {
+            if light_def.enabled {
+                spawn_light(light_def, commands);
+            }
+        }
+    } else {
+        // Hardcoded defaults (backward compatibility)
+        commands.spawn((
+            DirectionalLight {
+                illuminance: 10000.0,
+                shadows_enabled: true,
+                ..default()
+            },
+            Transform::from_rotation(Quat::from_euler(
+                EulerRot::XYZ,
+                -std::f32::consts::FRAC_PI_4,
+                std::f32::consts::FRAC_PI_4,
+                0.0,
+            )),
+        ));
+        commands.insert_resource(GlobalAmbientLight {
+            color: Color::WHITE,
+            brightness: 300.0,
+            affects_lightmapped_meshes: true,
+        });
+    }
 
     SceneInfo {
         camera_pos,
@@ -315,4 +323,68 @@ fn convert_rotation_angles(rot: &RotationSpec) -> Quat {
     };
 
     Quat::from_euler(euler_rot, rx, ry, rz)
+}
+
+fn color_from_rgb(c: &ColorRgb) -> Color {
+    Color::srgb(c.r, c.g, c.b)
+}
+
+fn spawn_light(light_def: &LightDef, commands: &mut Commands) {
+    match &light_def.kind {
+        LightKind::Sun { direction, illuminance, color, shadows } => {
+            let dir_yup = zup_to_yup(*direction).normalize_or_zero();
+            let transform = Transform::IDENTITY.looking_to(dir_yup, Vec3::Y);
+            commands.spawn((
+                DirectionalLight {
+                    illuminance: *illuminance,
+                    color: color_from_rgb(color),
+                    shadows_enabled: *shadows,
+                    ..default()
+                },
+                transform,
+            ));
+        }
+        LightKind::Point { position, intensity, color, range, radius, shadows } => {
+            let pos_yup = zup_to_yup(*position);
+            commands.spawn((
+                PointLight {
+                    intensity: *intensity,
+                    color: color_from_rgb(color),
+                    range: *range,
+                    radius: *radius,
+                    shadows_enabled: *shadows,
+                    ..default()
+                },
+                Transform::from_translation(pos_yup),
+            ));
+        }
+        LightKind::Spot {
+            position, direction, intensity, color,
+            range, radius, inner_angle_deg, outer_angle_deg, shadows,
+        } => {
+            let pos_yup = zup_to_yup(*position);
+            let dir_yup = zup_to_yup(*direction).normalize_or_zero();
+            let transform = Transform::from_translation(pos_yup).looking_to(dir_yup, Vec3::Y);
+            commands.spawn((
+                SpotLight {
+                    intensity: *intensity,
+                    color: color_from_rgb(color),
+                    range: *range,
+                    radius: *radius,
+                    inner_angle: inner_angle_deg.to_radians(),
+                    outer_angle: outer_angle_deg.to_radians(),
+                    shadows_enabled: *shadows,
+                    ..default()
+                },
+                transform,
+            ));
+        }
+        LightKind::Ambient { color, brightness } => {
+            commands.insert_resource(GlobalAmbientLight {
+                color: color_from_rgb(color),
+                brightness: *brightness,
+                affects_lightmapped_meshes: true,
+            });
+        }
+    }
 }

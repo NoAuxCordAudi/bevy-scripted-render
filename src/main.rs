@@ -86,8 +86,9 @@ fn main() -> Result<()> {
     let glist_scene = glist::parse_glist(&xml)?;
 
     println!(
-        "Parsed {} objects from {}",
+        "Parsed {} objects and {} lights from {}",
         glist_scene.objects.len(),
+        glist_scene.lights.len(),
         cli.input
     );
 

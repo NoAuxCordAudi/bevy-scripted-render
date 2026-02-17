@@ -127,6 +127,36 @@ pub fn parse_nested_triple(reader: &mut Reader<&[u8]>, end_tag: &[u8]) -> Result
     }
 }
 
+/// Parse `<r>/<g>/<b>` children until the given end tag
+pub fn parse_color_rgb(reader: &mut Reader<&[u8]>, end_tag: &[u8]) -> Result<[f32; 3]> {
+    let mut vals = [1.0f32; 3]; // default white
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"r" => vals[0] = read_text_f32(reader)?,
+                b"g" => vals[1] = read_text_f32(reader)?,
+                b"b" => vals[2] = read_text_f32(reader)?,
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == end_tag => return Ok(vals),
+            Ok(Event::Eof) => return Ok(vals),
+            Err(e) => return Err(anyhow::anyhow!("XML error in parse_color_rgb: {}", e)),
+            _ => {}
+        }
+    }
+}
+
+pub fn read_text_bool(reader: &mut Reader<&[u8]>, default: bool) -> Result<bool> {
+    let text = read_text_string(reader)?;
+    match text.trim().to_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        "" => Ok(default),
+        other => Err(anyhow::anyhow!("invalid boolean value: '{}'", other)),
+    }
+}
+
 pub fn skip_element(reader: &mut Reader<&[u8]>) -> Result<()> {
     let mut depth = 1u32;
     loop {
