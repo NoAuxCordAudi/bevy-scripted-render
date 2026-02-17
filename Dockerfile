@@ -1,4 +1,5 @@
-FROM rust:latest
+#FROM rust:latest
+FROM nvidia/cuda:12.2.2-devel-ubuntu22.04
 
 ARG TZ
 ENV TZ="$TZ"
@@ -31,8 +32,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV SHELL=/bin/bash
 
 ENV USERNAME=user1
+ARG UID=1000
+ARG GID=1000
 
-RUN useradd -m -s /bin/bash $USERNAME && \
+RUN groupadd -g $GID $USERNAME && \
+    useradd -m -s /bin/bash -u $UID -g $GID $USERNAME && \
     usermod -aG sudo $USERNAME && \
     echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers
 
@@ -56,7 +60,26 @@ WORKDIR /workspace
 ENV EDITOR=vim
 ENV VISUAL=vim
 
+# Install Rust
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+  bash -s -- -y --default-toolchain stable --profile default
+ENV PATH="/root/.cargo/bin:${PATH}"
+ENV RUSTUP_HOME="/root/.rustup"
+ENV CARGO_HOME="/root/.cargo"
+
+# Copy Rust toolchain to node user's home directory
+RUN mkdir -p /home/$USERNAME/.cargo /home/$USERNAME/.rustup && \
+    cp -r /root/.cargo/* /home/$USERNAME/.cargo/ && \
+    cp -r /root/.rustup/* /home/$USERNAME/.rustup/ && \
+    chown -R $USERNAME:$USERNAME /home/$USERNAME/.cargo /home/$USERNAME/.rustup
+
+# Set Rust environment for node user
+ENV PATH="/home/$USERNAME/.cargo/bin:$PATH"
+ENV RUSTUP_HOME="/home/$USERNAME/.rustup"
+ENV CARGO_HOME="/home/$USERNAME/.cargo"
+
 USER $USERNAME
+
 
 # Install Claude
 RUN curl -fsSL https://claude.ai/install.sh | bash
