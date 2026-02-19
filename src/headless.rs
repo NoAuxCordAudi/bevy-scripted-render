@@ -1,5 +1,4 @@
 use bevy::{
-    app::AppExit,
     asset::RenderAssetUsages,
     prelude::*,
     render::{
@@ -112,14 +111,14 @@ fn extract_config(mut commands: Commands, config: Extract<Option<Res<HeadlessRen
     }
 }
 
-/// Extract CameraRepositioned from main world to render world as the scene-ready gate.
-/// Frame counting only starts after GLB loading AND camera repositioning are complete.
+/// Extract GlbAssetsReady from main world to render world as the scene-ready gate.
+/// Frame counting only starts after GLB assets are loaded.
 fn extract_scene_ready(
     mut commands: Commands,
-    repositioned: Extract<Option<Res<crate::CameraRepositioned>>>,
+    ready: Extract<Option<Res<GlbAssetsReady>>>,
 ) {
-    if let Some(repositioned) = repositioned.as_ref() {
-        commands.insert_resource(RenderWorldSceneReady(repositioned.0));
+    if let Some(ready) = ready.as_ref() {
+        commands.insert_resource(RenderWorldSceneReady(ready.0));
     }
 }
 
@@ -238,7 +237,6 @@ fn receive_and_save_image(
     receiver: Res<MainWorldReceiver>,
     config: Option<Res<HeadlessRenderConfig>>,
     mut frame_count: ResMut<FrameCount>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     frame_count.0 += 1;
 
@@ -250,7 +248,11 @@ fn receive_and_save_image(
     if let Ok(data) = receiver.0.try_recv() {
         info!("Saving render to {}", config.output_path);
         save_png(&data, config.width, config.height, &config.output_path);
-        exit.write(AppExit::Success);
+        // Immediately terminate without running atexit handlers or destructors.
+        // std::process::exit() still runs C atexit handlers, which can trigger
+        // Vulkan driver crashes when wgpu's GPU resources are cleaned up.
+        // libc::_exit() bypasses all of that.
+        unsafe { libc::_exit(0) };
     }
 }
 

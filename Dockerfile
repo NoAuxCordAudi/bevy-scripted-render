@@ -101,6 +101,9 @@ ENV CARGO_HOME="/home/$USERNAME/.cargo"
 USER $USERNAME
 
 
+# Install rust-analyzer LSP
+RUN rustup component add rust-analyzer
+
 # Install Claude
 RUN curl -fsSL -o /tmp/claude-install.sh https://claude.ai/install.sh && \
   bash /tmp/claude-install.sh && \

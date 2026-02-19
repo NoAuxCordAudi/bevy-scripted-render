@@ -84,12 +84,20 @@ impl Default for ColorRgb {
 }
 
 #[derive(Debug)]
+pub enum AreaShape {
+    Sphere { radius: f32 },
+    Rectangle { width: f32, height: f32 },
+    Disk { radius: f32 },
+}
+
+#[derive(Debug)]
 pub struct LightDef {
     pub enabled: bool,
     pub kind: LightKind,
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub enum LightKind {
     Sun {
         direction: [f32; 3],
@@ -119,6 +127,13 @@ pub enum LightKind {
     Ambient {
         color: ColorRgb,
         brightness: f32,
+    },
+    Area {
+        shape: AreaShape,
+        position: [f32; 3],
+        direction: [f32; 3],
+        intensity: f32,
+        color: ColorRgb,
     },
 }
 
@@ -448,6 +463,7 @@ fn parse_light(
         "point" => parse_point_light(reader)?,
         "spot" => parse_spot_light(reader)?,
         "ambient" => parse_ambient_light(reader)?,
+        "area" => parse_area_light(reader)?,
         other => {
             consume_until_end(reader, b"light")?;
             return Err(anyhow::anyhow!("unknown light type: '{}'", other));
@@ -579,5 +595,48 @@ fn parse_ambient_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
     }
 
     Ok(LightKind::Ambient { color, brightness })
+}
+
+fn parse_area_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
+    let mut shape_str = String::from("sphere");
+    let mut position = [0.0f32; 3];
+    let mut direction = [0.0, 0.0, -1.0f32];
+    let mut intensity = 5000.0f32;
+    let mut color = ColorRgb::default();
+    let mut radius = 0.5f32;
+    let mut width = 1.0f32;
+    let mut height = 0.5f32;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"shape" => shape_str = read_text_string(reader)?,
+                b"position" => position = parse_nested_point(reader, b"position")?,
+                b"direction" => direction = parse_nested_point(reader, b"direction")?,
+                b"intensity" => intensity = read_text_f32(reader)?,
+                b"color" => {
+                    let c = parse_color_rgb(reader, b"color")?;
+                    color = ColorRgb { r: c[0], g: c[1], b: c[2] };
+                }
+                b"radius" => radius = read_text_f32(reader)?,
+                b"width" => width = read_text_f32(reader)?,
+                b"height" => height = read_text_f32(reader)?,
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"light" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in area light: {}", e)),
+            _ => {}
+        }
+    }
+
+    let shape = match shape_str.trim().to_lowercase().as_str() {
+        "sphere" => AreaShape::Sphere { radius },
+        "rectangle" | "rect" => AreaShape::Rectangle { width, height },
+        "disk" | "disc" => AreaShape::Disk { radius },
+        other => return Err(anyhow::anyhow!("unknown area light shape: '{}'", other)),
+    };
+
+    Ok(LightKind::Area { shape, position, direction, intensity, color })
 }
 

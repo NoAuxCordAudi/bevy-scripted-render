@@ -16,7 +16,7 @@ pub struct SensorConfig {
     pub aperture: ApertureSpec,
     #[allow(dead_code)]
     pub integration_time: f32,
-    pub samples: Option<u32>,
+    pub samples: u32,
     pub position: [f32; 3],
     pub attitude: AttitudeSpec,
 }
@@ -101,7 +101,7 @@ pub fn parse_sensor(xml: &str) -> Result<SensorConfig> {
     let mut pixel_pitch_um = 5.0f32;
     let mut aperture = ApertureSpec::FNumber(2.8);
     let mut integration_time = 0.01f32;
-    let mut samples: Option<u32> = None;
+    let mut samples: u32 = 1;
     let mut position = [0.0f32; 3];
     let mut attitude = AttitudeSpec::LookAt {
         target: [0.0, 0.0, 0.0],
@@ -152,7 +152,7 @@ fn parse_sensor_body(
     pixel_pitch_um: &mut f32,
     aperture: &mut ApertureSpec,
     integration_time: &mut f32,
-    samples: &mut Option<u32>,
+    samples: &mut u32,
     position: &mut [f32; 3],
     attitude: &mut AttitudeSpec,
 ) -> Result<()> {
@@ -180,7 +180,7 @@ fn parse_sensor_body(
                     *integration_time = read_text_f32(reader)?;
                 }
                 b"samples" => {
-                    *samples = Some(read_text_u32(reader)?);
+                    *samples = read_text_u32(reader)?;
                 }
                 b"position" => {
                     *position = parse_nested_point(reader, b"position")?;

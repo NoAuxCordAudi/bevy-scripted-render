@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy::scene::SceneRoot;
 use bevy::solari::prelude::RaytracingMesh3d;
 
-use crate::glist::{ColorRgb, GeometryList, LightDef, LightKind, RotationSpec, Shape, StaticInstance};
+use crate::glist::{AreaShape, ColorRgb, GeometryList, LightDef, LightKind, RotationSpec, Shape, StaticInstance};
 
 /// Marker component for ground plane entities (excluded from camera framing)
 #[derive(Component)]
@@ -32,10 +32,8 @@ pub fn zup_to_yup(p: [f32; 3]) -> Vec3 {
     Vec3::new(p[0], p[2], -p[1])
 }
 
-/// Camera positioning info returned by build_scene
+/// Info returned by build_scene
 pub struct SceneInfo {
-    pub camera_pos: Vec3,
-    pub camera_target: Vec3,
     pub pending_assets: Vec<UntypedHandle>,
 }
 
@@ -48,9 +46,6 @@ pub fn build_scene(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     asset_server: &Res<AssetServer>,
 ) -> SceneInfo {
-    let mut min_bounds = Vec3::splat(f32::MAX);
-    let mut max_bounds = Vec3::splat(f32::MIN);
-    let mut has_objects = false;
     let mut pending_assets: Vec<UntypedHandle> = Vec::new();
 
     for obj in &glist.objects {
@@ -66,12 +61,6 @@ pub fn build_scene(
 
                 for instance in &obj.instances {
                     let instance_transform = compute_instance_transform(instance);
-
-                    let pos = instance_transform.translation;
-                    min_bounds = min_bounds.min(pos - Vec3::splat(5.0));
-                    max_bounds = max_bounds.max(pos + Vec3::splat(5.0));
-                    has_objects = true;
-
                     commands.spawn((
                         SceneRoot(scene_handle.clone()),
                         instance_transform,
@@ -94,11 +83,6 @@ pub fn build_scene(
                     let instance_transform = compute_instance_transform(instance);
                     let final_transform = instance_transform * base_transform;
 
-                    let pos = final_transform.translation;
-                    min_bounds = min_bounds.min(pos - Vec3::splat(2.0));
-                    max_bounds = max_bounds.max(pos + Vec3::splat(2.0));
-                    has_objects = true;
-
                     let mut entity = commands.spawn((
                         Mesh3d(mesh.clone()),
                         RaytracingMesh3d(mesh),
@@ -113,24 +97,12 @@ pub fn build_scene(
         }
     }
 
-    // Default bounds if no objects
-    if !has_objects {
-        min_bounds = Vec3::splat(-5.0);
-        max_bounds = Vec3::splat(5.0);
-    }
-
-    // Auto-position camera
-    let center = (min_bounds + max_bounds) * 0.5;
-    let extent = (max_bounds - min_bounds).length().max(5.0);
-    let camera_offset = Vec3::new(0.7, 0.5, 0.7).normalize() * extent * 1.5;
-    let camera_pos = center + camera_offset;
-
     // Lights: use GLIST-defined lights if any enabled, otherwise hardcoded defaults
     let has_enabled_lights = glist.lights.iter().any(|l| l.enabled);
     if has_enabled_lights {
         for light_def in &glist.lights {
             if light_def.enabled {
-                spawn_light(light_def, commands);
+                spawn_light(light_def, commands, meshes, materials);
             }
         }
     } else {
@@ -148,16 +120,9 @@ pub fn build_scene(
                 0.0,
             )),
         ));
-        commands.insert_resource(GlobalAmbientLight {
-            color: Color::WHITE,
-            brightness: 300.0,
-            affects_lightmapped_meshes: true,
-        });
     }
 
     SceneInfo {
-        camera_pos,
-        camera_target: center,
         pending_assets,
     }
 }
@@ -329,7 +294,24 @@ fn color_from_rgb(c: &ColorRgb) -> Color {
     Color::srgb(c.r, c.g, c.b)
 }
 
-fn spawn_light(light_def: &LightDef, commands: &mut Commands) {
+fn emissive_light_material(
+    color: &ColorRgb,
+    intensity: f32,
+    materials: &mut ResMut<Assets<StandardMaterial>>,
+) -> Handle<StandardMaterial> {
+    materials.add(StandardMaterial {
+        emissive: LinearRgba::new(color.r * intensity, color.g * intensity, color.b * intensity, 1.0),
+        base_color: Color::BLACK,
+        ..default()
+    })
+}
+
+fn spawn_light(
+    light_def: &LightDef,
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<StandardMaterial>>,
+) {
     match &light_def.kind {
         LightKind::Sun { direction, illuminance, color, shadows } => {
             let dir_yup = zup_to_yup(*direction).normalize_or_zero();
@@ -344,47 +326,87 @@ fn spawn_light(light_def: &LightDef, commands: &mut Commands) {
                 transform,
             ));
         }
-        LightKind::Point { position, intensity, color, range, radius, shadows } => {
+        LightKind::Point { position, intensity, color, radius, .. } => {
             let pos_yup = zup_to_yup(*position);
+            let r = radius.max(0.1);
+            let mesh = meshes.add(mesh_with_tangents(Sphere::new(r).into()));
+            let material = emissive_light_material(color, *intensity, materials);
             commands.spawn((
-                PointLight {
-                    intensity: *intensity,
-                    color: color_from_rgb(color),
-                    range: *range,
-                    radius: *radius,
-                    shadows_enabled: *shadows,
-                    ..default()
-                },
+                Mesh3d(mesh.clone()),
+                RaytracingMesh3d(mesh),
+                MeshMaterial3d(material),
                 Transform::from_translation(pos_yup),
             ));
         }
         LightKind::Spot {
-            position, direction, intensity, color,
-            range, radius, inner_angle_deg, outer_angle_deg, shadows,
+            position, direction, intensity, color, radius, ..
         } => {
             let pos_yup = zup_to_yup(*position);
             let dir_yup = zup_to_yup(*direction).normalize_or_zero();
-            let transform = Transform::from_translation(pos_yup).looking_to(dir_yup, Vec3::Y);
+            let r = radius.max(0.1);
+            let mesh = meshes.add(mesh_with_tangents(Circle::new(r).into()));
+            let material = emissive_light_material(color, *intensity, materials);
+            let rotation = if dir_yup.length_squared() > 0.0 {
+                Quat::from_rotation_arc(Vec3::Z, dir_yup)
+            } else {
+                Quat::IDENTITY
+            };
             commands.spawn((
-                SpotLight {
-                    intensity: *intensity,
-                    color: color_from_rgb(color),
-                    range: *range,
-                    radius: *radius,
-                    inner_angle: inner_angle_deg.to_radians(),
-                    outer_angle: outer_angle_deg.to_radians(),
-                    shadows_enabled: *shadows,
-                    ..default()
-                },
-                transform,
+                Mesh3d(mesh.clone()),
+                RaytracingMesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::from_translation(pos_yup).with_rotation(rotation),
             ));
         }
-        LightKind::Ambient { color, brightness } => {
-            commands.insert_resource(GlobalAmbientLight {
-                color: color_from_rgb(color),
-                brightness: *brightness,
-                affects_lightmapped_meshes: true,
-            });
+        LightKind::Ambient { .. } => {
+            warn!("Ambient light ignored: not supported by Solari pathtracer. Use directional or emissive area lights.");
+        }
+        LightKind::Area { shape, position, direction, intensity, color } => {
+            let pos_yup = zup_to_yup(*position);
+            let dir_yup = zup_to_yup(*direction).normalize_or_zero();
+            let material = emissive_light_material(color, *intensity, materials);
+
+            match shape {
+                AreaShape::Sphere { radius } => {
+                    let r = radius.max(0.1);
+                    let mesh = meshes.add(mesh_with_tangents(Sphere::new(r).into()));
+                    commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        RaytracingMesh3d(mesh),
+                        MeshMaterial3d(material),
+                        Transform::from_translation(pos_yup),
+                    ));
+                }
+                AreaShape::Disk { radius } => {
+                    let r = radius.max(0.1);
+                    let mesh = meshes.add(mesh_with_tangents(Circle::new(r).into()));
+                    let rotation = if dir_yup.length_squared() > 0.0 {
+                        Quat::from_rotation_arc(Vec3::Z, dir_yup)
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        RaytracingMesh3d(mesh),
+                        MeshMaterial3d(material),
+                        Transform::from_translation(pos_yup).with_rotation(rotation),
+                    ));
+                }
+                AreaShape::Rectangle { width, height } => {
+                    let mesh = meshes.add(mesh_with_tangents(Rectangle::new(*width, *height).into()));
+                    let rotation = if dir_yup.length_squared() > 0.0 {
+                        Quat::from_rotation_arc(Vec3::Z, dir_yup)
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        RaytracingMesh3d(mesh),
+                        MeshMaterial3d(material),
+                        Transform::from_translation(pos_yup).with_rotation(rotation),
+                    ));
+                }
+            }
         }
     }
 }
