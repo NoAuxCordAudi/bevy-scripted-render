@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-bevy = { version = "0.18", features = ["bevy_solari", "png"] }
+bevy = { version = "0.18", features = ["bevy_solari", "png", "jpeg"] }
 quick-xml = { version = "0.37", features = ["serialize"] }
 serde = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 crossbeam-channel = "0.5"
 image = { version = "0.25", features = ["png"] }
+gltf = { version = "1.4", features = ["KHR_materials_pbrSpecularGlossiness"] }
 libc = "0.2"
+
+[dev-dependencies]
+once_cell = "1.21.3"

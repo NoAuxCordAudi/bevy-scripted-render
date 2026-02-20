@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::keyframe::{CameraKeyframeValue, Keyframe, KeyframeTrack};
 use crate::scene::zup_to_yup;
 use crate::xml_helpers::*;
 
@@ -19,6 +20,9 @@ pub struct SensorConfig {
     pub samples: u32,
     pub position: [f32; 3],
     pub attitude: AttitudeSpec,
+    pub framerate: Option<f32>,
+    pub time_range: Option<(f32, f32)>,
+    pub camera_keyframes: Option<KeyframeTrack<CameraKeyframeValue>>,
 }
 
 #[derive(Debug)]
@@ -28,7 +32,7 @@ pub enum ApertureSpec {
     DiameterMm(f32),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AttitudeSpec {
     LookAt {
         target: [f32; 3],
@@ -90,6 +94,44 @@ impl SensorConfig {
             }
         }
     }
+
+    /// Whether this sensor config describes an animated sequence.
+    pub fn is_animated(&self) -> bool {
+        self.framerate.is_some() && self.time_range.is_some()
+    }
+
+    /// Total number of output frames. Returns 1 for static scenes.
+    pub fn total_frames(&self) -> u32 {
+        match (self.framerate, self.time_range) {
+            (Some(fps), Some((start, end))) => {
+                let duration = (end - start).max(0.0);
+                (duration * fps).ceil() as u32 + 1
+            }
+            _ => 1,
+        }
+    }
+
+    /// Time in seconds for a given output frame index.
+    pub fn time_for_frame(&self, frame_idx: u32) -> f32 {
+        match (self.framerate, self.time_range) {
+            (Some(fps), Some((start, _end))) => {
+                start + frame_idx as f32 / fps
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Get the camera transform at time `t`, using keyframes if available,
+    /// falling back to the static position/attitude.
+    pub fn camera_transform_at(&self, t: f32) -> Transform {
+        if let Some(ref track) = self.camera_keyframes {
+            if !track.is_empty() {
+                let value = track.sample_smooth(t);
+                return value.to_transform();
+            }
+        }
+        self.to_camera_transform()
+    }
 }
 
 pub fn parse_sensor(xml: &str) -> Result<SensorConfig> {
@@ -107,6 +149,9 @@ pub fn parse_sensor(xml: &str) -> Result<SensorConfig> {
         target: [0.0, 0.0, 0.0],
         up: [0.0, 0.0, 1.0],
     };
+    let mut framerate: Option<f32> = None;
+    let mut time_range: Option<(f32, f32)> = None;
+    let mut camera_keyframes: Option<Vec<Keyframe<CameraKeyframeValue>>> = None;
 
     loop {
         match reader.read_event() {
@@ -122,6 +167,9 @@ pub fn parse_sensor(xml: &str) -> Result<SensorConfig> {
                     &mut samples,
                     &mut position,
                     &mut attitude,
+                    &mut framerate,
+                    &mut time_range,
+                    &mut camera_keyframes,
                 )?;
             }
             Ok(Event::Eof) => break,
@@ -129,6 +177,8 @@ pub fn parse_sensor(xml: &str) -> Result<SensorConfig> {
             _ => {}
         }
     }
+
+    let camera_keyframes_track = camera_keyframes.map(KeyframeTrack::new);
 
     Ok(SensorConfig {
         width,
@@ -140,6 +190,9 @@ pub fn parse_sensor(xml: &str) -> Result<SensorConfig> {
         samples,
         position,
         attitude,
+        framerate,
+        time_range,
+        camera_keyframes: camera_keyframes_track,
     })
 }
 
@@ -155,6 +208,9 @@ fn parse_sensor_body(
     samples: &mut u32,
     position: &mut [f32; 3],
     attitude: &mut AttitudeSpec,
+    framerate: &mut Option<f32>,
+    time_range: &mut Option<(f32, f32)>,
+    camera_keyframes: &mut Option<Vec<Keyframe<CameraKeyframeValue>>>,
 ) -> Result<()> {
     loop {
         match reader.read_event() {
@@ -189,6 +245,15 @@ fn parse_sensor_body(
                     let mode = get_attr(e, "mode").unwrap_or_else(|| "lookat".to_string());
                     *attitude = parse_attitude(reader, &mode)?;
                 }
+                b"framerate" => {
+                    *framerate = Some(read_text_f32(reader)?);
+                }
+                b"timerange" => {
+                    *time_range = Some(parse_timerange(reader)?);
+                }
+                b"keyframes" => {
+                    *camera_keyframes = Some(parse_camera_keyframes(reader)?);
+                }
                 _ => skip_element(reader)?,
             },
             Ok(Event::End(ref e)) if e.name().as_ref() == b"sensor" => return Ok(()),
@@ -219,7 +284,86 @@ fn parse_pixelcount(
     }
 }
 
-fn parse_attitude(reader: &mut Reader<&[u8]>, mode: &str) -> Result<AttitudeSpec> {
+fn parse_timerange(reader: &mut Reader<&[u8]>) -> Result<(f32, f32)> {
+    let mut start = 0.0f32;
+    let mut end = 1.0f32;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"start" => start = read_text_f32(reader)?,
+                b"end" => end = read_text_f32(reader)?,
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"timerange" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in timerange: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok((start, end))
+}
+
+fn parse_camera_keyframes(reader: &mut Reader<&[u8]>) -> Result<Vec<Keyframe<CameraKeyframeValue>>> {
+    let mut keyframes = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"keyframe" => {
+                let t = get_attr(e, "t")
+                    .unwrap_or_else(|| "0.0".to_string())
+                    .parse::<f32>()
+                    .unwrap_or(0.0);
+                let kf = parse_camera_keyframe_body(reader, t)?;
+                keyframes.push(kf);
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"keyframes" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in camera keyframes: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(keyframes)
+}
+
+fn parse_camera_keyframe_body(
+    reader: &mut Reader<&[u8]>,
+    t: f32,
+) -> Result<Keyframe<CameraKeyframeValue>> {
+    let mut position = [0.0f32; 3];
+    let mut attitude = AttitudeSpec::LookAt {
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"position" => {
+                    position = parse_nested_point(reader, b"position")?;
+                }
+                b"attitude" => {
+                    let mode = get_attr(e, "mode").unwrap_or_else(|| "lookat".to_string());
+                    attitude = parse_attitude(reader, &mode)?;
+                }
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"keyframe" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in camera keyframe: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(Keyframe {
+        t,
+        value: CameraKeyframeValue { position, attitude },
+    })
+}
+
+pub fn parse_attitude(reader: &mut Reader<&[u8]>, mode: &str) -> Result<AttitudeSpec> {
     match mode {
         "euler" => parse_attitude_euler(reader),
         _ => parse_attitude_lookat(reader),

@@ -1,5 +1,6 @@
 mod glist;
 mod headless;
+mod keyframe;
 mod scene;
 mod sensor;
 mod xml_helpers;
@@ -19,6 +20,10 @@ use bevy::winit::WinitPlugin;
 use clap::Parser;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use crate::headless::{AnimationState, RenderPhase};
+use crate::keyframe::interpolate_instance_keyframes;
+use crate::scene::{DynamicInstanceMarker, DynamicLightMarker, MainCamera};
 
 #[derive(Parser, Debug)]
 #[command(name = "bevy-scripted-render")]
@@ -41,6 +46,13 @@ struct Cli {
 struct SceneConfig {
     glist: glist::GeometryList,
     output: String,
+    sensor: sensor::SensorConfig,
+}
+
+/// Resource holding parsed data for runtime keyframe queries.
+#[derive(Resource)]
+struct AnimationData {
+    glist: glist::GeometryList,
     sensor: sensor::SensorConfig,
 }
 
@@ -89,11 +101,33 @@ fn main() -> Result<()> {
         sensor_config.fov_y_radians().to_degrees()
     );
 
+    let total_frames = sensor_config.total_frames();
+    if sensor_config.is_animated() {
+        println!(
+            "Animation: {} fps, time {:.2}-{:.2}s, {} output frames",
+            sensor_config.framerate.unwrap_or(1.0),
+            sensor_config.time_range.map(|r| r.0).unwrap_or(0.0),
+            sensor_config.time_range.map(|r| r.1).unwrap_or(0.0),
+            total_frames
+        );
+    }
+
+    // Parse a second copy for AnimationData (runtime queries)
+    let glist_scene_2 = glist::parse_glist(&xml)?;
+    let sensor_config_2 = sensor::parse_sensor(&sensor_xml)?;
+
     let config = SceneConfig {
         glist: glist_scene,
         output: cli.output,
         sensor: sensor_config,
     };
+
+    let anim_data = AnimationData {
+        glist: glist_scene_2,
+        sensor: sensor_config_2,
+    };
+
+    let anim_state = AnimationState::new(total_frames);
 
     let asset_dir_str = asset_dir.to_string_lossy().to_string();
 
@@ -118,6 +152,8 @@ fn main() -> Result<()> {
         .add_plugins(PathtracingPlugin)
         .add_plugins(headless::HeadlessCapturePlugin)
         .insert_resource(config)
+        .insert_resource(anim_data)
+        .insert_resource(anim_state)
         .insert_resource(GlbLoadTracker::default())
         .insert_resource(GlbMeshTagged::default())
         .insert_resource(headless::GlbAssetsReady(false))
@@ -128,6 +164,10 @@ fn main() -> Result<()> {
             (
                 add_raytracing_to_glb_meshes,
                 check_glb_assets_loaded,
+                update_animated_transforms,
+                headless::advance_animation_state,
+                headless::check_accumulation,
+                headless::receive_and_save_frame,
             )
                 .chain(),
         )
@@ -187,6 +227,7 @@ fn setup_scene(
         ),
         cam_transform,
         cam_projection,
+        MainCamera,
     ));
 
     // Insert headless render config
@@ -269,3 +310,130 @@ fn check_glb_assets_loaded(
     }
 }
 
+/// Update camera, object, and light transforms based on current animation frame.
+/// Runs during SetupFrame phase.
+fn update_animated_transforms(
+    mut anim_state: ResMut<AnimationState>,
+    anim_data: Res<AnimationData>,
+    mut camera_query: Query<&mut Transform, With<MainCamera>>,
+    mut dynamic_instances: Query<(&DynamicInstanceMarker, &mut Transform), Without<MainCamera>>,
+    mut dynamic_lights: Query<
+        (&DynamicLightMarker, &mut Transform),
+        (Without<MainCamera>, Without<DynamicInstanceMarker>),
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if anim_state.phase != RenderPhase::SetupFrame {
+        return;
+    }
+    if anim_state.setup_done {
+        return;
+    }
+
+    let t = anim_data
+        .sensor
+        .time_for_frame(anim_state.current_output_frame);
+
+    println!(
+        "Setting up frame {}/{} at t={:.4}s",
+        anim_state.current_output_frame + 1,
+        anim_state.total_output_frames,
+        t
+    );
+
+    // Update camera
+    // Note: Do NOT manually set pathtracer.reset = true here.
+    // Bevy Solari's extract_pathtracer system auto-detects GlobalTransform
+    // changes and sets reset accordingly. Manually setting reset = true would
+    // persist in the main world forever (the extract clones, never clears it),
+    // causing the pathtracer to reset accumulation every frame (1 spp = grainy).
+    if let Ok(mut cam_transform) = camera_query.single_mut() {
+        let new_transform = anim_data.sensor.camera_transform_at(t);
+        *cam_transform = new_transform;
+    }
+
+    // Update dynamic object instances
+    for (marker, mut transform) in &mut dynamic_instances {
+        if let Some(obj) = anim_data.glist.objects.get(marker.object_index) {
+            if let Some(di) = obj.dynamic_instances.get(marker.dynamic_instance_index) {
+                let (translation, rotation, scale) =
+                    interpolate_instance_keyframes(&di.keyframes, t);
+
+                // Get base transform from shape
+                let base_transform = get_base_transform_for_object(obj);
+
+                let instance_transform = scene::compute_dynamic_instance_transform(
+                    translation,
+                    rotation.as_ref(),
+                    scale,
+                );
+                *transform = instance_transform * base_transform;
+            }
+        }
+    }
+
+    // Update dynamic lights
+    for (marker, mut transform) in &mut dynamic_lights {
+        if let Some(light_def) = anim_data.glist.lights.get(marker.light_index) {
+            if !light_def.keyframes.is_empty() {
+                let interpolated =
+                    keyframe::interpolate_light_keyframes(&light_def.keyframes, t);
+
+                if let Some(pos) = interpolated.position {
+                    transform.translation = scene::zup_to_yup(pos);
+                }
+
+                // Update direction (for sun/directional and spot lights)
+                if let Some(dir) = interpolated.direction {
+                    let dir_yup = scene::zup_to_yup(dir).normalize_or_zero();
+                    if dir_yup.length_squared() > 0.0 {
+                        transform.rotation =
+                            Transform::IDENTITY.looking_to(dir_yup, Vec3::Y).rotation;
+                    }
+                }
+
+                // Update emissive material intensity/color
+                if interpolated.intensity.is_some() || interpolated.color.is_some() {
+                    if let Some(mat) = marker.material_handle.as_ref().and_then(|h| materials.get_mut(h)) {
+                        let base_color = match &light_def.kind {
+                            glist::LightKind::Point { color, .. }
+                            | glist::LightKind::Spot { color, .. }
+                            | glist::LightKind::Area { color, .. } => color.clone(),
+                            _ => glist::ColorRgb::default(),
+                        };
+                        let base_intensity = match &light_def.kind {
+                            glist::LightKind::Point { intensity, .. }
+                            | glist::LightKind::Spot { intensity, .. }
+                            | glist::LightKind::Area { intensity, .. } => *intensity,
+                            _ => 1.0,
+                        };
+
+                        let color = interpolated.color.unwrap_or(base_color);
+                        let intensity = interpolated.intensity.unwrap_or(base_intensity);
+                        mat.emissive = LinearRgba::new(
+                            color.r * intensity,
+                            color.g * intensity,
+                            color.b * intensity,
+                            1.0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    anim_state.setup_done = true;
+}
+
+/// Get the base transform for an object's shape (for dynamic instances).
+fn get_base_transform_for_object(obj: &glist::Object) -> Transform {
+    match &obj.base_geometry {
+        glist::Shape::Glb { .. } => Transform::IDENTITY,
+        _ => {
+            // We can't easily recompute the mesh-based transform without mesh assets.
+            // For primitives, the base transform encodes the shape's position/orientation.
+            // Dynamic instances should specify full translations, so IDENTITY is reasonable.
+            Transform::IDENTITY
+        }
+    }
+}

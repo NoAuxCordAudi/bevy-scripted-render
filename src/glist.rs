@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::keyframe::{Keyframe, InstanceKeyframeValue, LightKeyframeValue};
 use crate::xml_helpers::*;
 
 /// Parsed GLIST scene
@@ -16,6 +17,13 @@ pub struct Object {
     pub enabled: bool,
     pub base_geometry: Shape,
     pub instances: Vec<StaticInstance>,
+    pub dynamic_instances: Vec<DynamicInstance>,
+}
+
+/// A dynamic (animated) instance with keyframes for transform over time.
+#[derive(Debug)]
+pub struct DynamicInstance {
+    pub keyframes: Vec<Keyframe<InstanceKeyframeValue>>,
 }
 
 #[derive(Debug)]
@@ -63,7 +71,7 @@ pub struct StaticInstance {
     pub matrix: Option<[f32; 16]>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RotationSpec {
     pub angles: [f32; 3],
     pub degrees: bool,
@@ -94,6 +102,7 @@ pub enum AreaShape {
 pub struct LightDef {
     pub enabled: bool,
     pub kind: LightKind,
+    pub keyframes: Vec<Keyframe<LightKeyframeValue>>,
 }
 
 #[derive(Debug)]
@@ -176,6 +185,7 @@ pub fn parse_glist(xml: &str) -> Result<GeometryList> {
 fn parse_object(reader: &mut Reader<&[u8]>, enabled: bool) -> Result<Object> {
     let mut shape: Option<Shape> = None;
     let mut instances = Vec::new();
+    let mut dynamic_instances = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -186,6 +196,9 @@ fn parse_object(reader: &mut Reader<&[u8]>, enabled: bool) -> Result<Object> {
                     }
                     b"staticinstance" => {
                         instances.push(parse_static_instance(reader)?);
+                    }
+                    b"dynamicinstance" => {
+                        dynamic_instances.push(parse_dynamic_instance(reader)?);
                     }
                     _ => {}
                 }
@@ -201,7 +214,7 @@ fn parse_object(reader: &mut Reader<&[u8]>, enabled: bool) -> Result<Object> {
     }
 
     let base_geometry = shape.context("object missing basegeometry")?;
-    if instances.is_empty() {
+    if instances.is_empty() && dynamic_instances.is_empty() {
         instances.push(StaticInstance::default());
     }
 
@@ -209,6 +222,7 @@ fn parse_object(reader: &mut Reader<&[u8]>, enabled: bool) -> Result<Object> {
         enabled,
         base_geometry,
         instances,
+        dynamic_instances,
     })
 }
 
@@ -458,7 +472,7 @@ fn parse_light(
     light_type: &str,
     enabled: bool,
 ) -> Result<LightDef> {
-    let kind = match light_type {
+    let (kind, keyframes) = match light_type {
         "sun" => parse_sun_light(reader)?,
         "point" => parse_point_light(reader)?,
         "spot" => parse_spot_light(reader)?,
@@ -469,14 +483,15 @@ fn parse_light(
             return Err(anyhow::anyhow!("unknown light type: '{}'", other));
         }
     };
-    Ok(LightDef { enabled, kind })
+    Ok(LightDef { enabled, kind, keyframes })
 }
 
-fn parse_sun_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
+fn parse_sun_light(reader: &mut Reader<&[u8]>) -> Result<(LightKind, Vec<Keyframe<LightKeyframeValue>>)> {
     let mut direction = [-1.0, -1.0, -1.0f32];
     let mut illuminance = 10000.0f32;
     let mut color = ColorRgb::default();
     let mut shadows = true;
+    let mut keyframes = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -488,6 +503,7 @@ fn parse_sun_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
                     color = ColorRgb { r: c[0], g: c[1], b: c[2] };
                 }
                 b"shadows" => shadows = read_text_bool(reader, true)?,
+                b"keyframes" => keyframes = parse_light_keyframes(reader)?,
                 _ => skip_element(reader)?,
             },
             Ok(Event::End(ref e)) if e.name().as_ref() == b"light" => break,
@@ -497,16 +513,17 @@ fn parse_sun_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
         }
     }
 
-    Ok(LightKind::Sun { direction, illuminance, color, shadows })
+    Ok((LightKind::Sun { direction, illuminance, color, shadows }, keyframes))
 }
 
-fn parse_point_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
+fn parse_point_light(reader: &mut Reader<&[u8]>) -> Result<(LightKind, Vec<Keyframe<LightKeyframeValue>>)> {
     let mut position = [0.0f32; 3];
     let mut intensity = 800.0f32;
     let mut color = ColorRgb::default();
     let mut range = 20.0f32;
     let mut radius = 0.0f32;
     let mut shadows = true;
+    let mut keyframes = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -520,6 +537,7 @@ fn parse_point_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
                 b"range" => range = read_text_f32(reader)?,
                 b"radius" => radius = read_text_f32(reader)?,
                 b"shadows" => shadows = read_text_bool(reader, true)?,
+                b"keyframes" => keyframes = parse_light_keyframes(reader)?,
                 _ => skip_element(reader)?,
             },
             Ok(Event::End(ref e)) if e.name().as_ref() == b"light" => break,
@@ -529,10 +547,10 @@ fn parse_point_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
         }
     }
 
-    Ok(LightKind::Point { position, intensity, color, range, radius, shadows })
+    Ok((LightKind::Point { position, intensity, color, range, radius, shadows }, keyframes))
 }
 
-fn parse_spot_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
+fn parse_spot_light(reader: &mut Reader<&[u8]>) -> Result<(LightKind, Vec<Keyframe<LightKeyframeValue>>)> {
     let mut position = [0.0f32; 3];
     let mut direction = [0.0, 0.0, -1.0f32];
     let mut intensity = 1200.0f32;
@@ -542,6 +560,7 @@ fn parse_spot_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
     let mut inner_angle_deg = 20.0f32;
     let mut outer_angle_deg = 30.0f32;
     let mut shadows = true;
+    let mut keyframes = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -558,6 +577,7 @@ fn parse_spot_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
                 b"innerangle" => inner_angle_deg = read_text_f32(reader)?,
                 b"outerangle" => outer_angle_deg = read_text_f32(reader)?,
                 b"shadows" => shadows = read_text_bool(reader, true)?,
+                b"keyframes" => keyframes = parse_light_keyframes(reader)?,
                 _ => skip_element(reader)?,
             },
             Ok(Event::End(ref e)) if e.name().as_ref() == b"light" => break,
@@ -567,13 +587,13 @@ fn parse_spot_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
         }
     }
 
-    Ok(LightKind::Spot {
+    Ok((LightKind::Spot {
         position, direction, intensity, color, range, radius,
         inner_angle_deg, outer_angle_deg, shadows,
-    })
+    }, keyframes))
 }
 
-fn parse_ambient_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
+fn parse_ambient_light(reader: &mut Reader<&[u8]>) -> Result<(LightKind, Vec<Keyframe<LightKeyframeValue>>)> {
     let mut color = ColorRgb::default();
     let mut brightness = 300.0f32;
 
@@ -594,10 +614,10 @@ fn parse_ambient_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
         }
     }
 
-    Ok(LightKind::Ambient { color, brightness })
+    Ok((LightKind::Ambient { color, brightness }, Vec::new()))
 }
 
-fn parse_area_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
+fn parse_area_light(reader: &mut Reader<&[u8]>) -> Result<(LightKind, Vec<Keyframe<LightKeyframeValue>>)> {
     let mut shape_str = String::from("sphere");
     let mut position = [0.0f32; 3];
     let mut direction = [0.0, 0.0, -1.0f32];
@@ -606,6 +626,7 @@ fn parse_area_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
     let mut radius = 0.5f32;
     let mut width = 1.0f32;
     let mut height = 0.5f32;
+    let mut keyframes = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -621,6 +642,7 @@ fn parse_area_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
                 b"radius" => radius = read_text_f32(reader)?,
                 b"width" => width = read_text_f32(reader)?,
                 b"height" => height = read_text_f32(reader)?,
+                b"keyframes" => keyframes = parse_light_keyframes(reader)?,
                 _ => skip_element(reader)?,
             },
             Ok(Event::End(ref e)) if e.name().as_ref() == b"light" => break,
@@ -637,6 +659,164 @@ fn parse_area_light(reader: &mut Reader<&[u8]>) -> Result<LightKind> {
         other => return Err(anyhow::anyhow!("unknown area light shape: '{}'", other)),
     };
 
-    Ok(LightKind::Area { shape, position, direction, intensity, color })
+    Ok((LightKind::Area { shape, position, direction, intensity, color }, keyframes))
+}
+
+fn parse_dynamic_instance(reader: &mut Reader<&[u8]>) -> Result<DynamicInstance> {
+    let mut keyframes = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"keyframes" => {
+                    keyframes = parse_instance_keyframes(reader)?;
+                }
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"dynamicinstance" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in dynamicinstance: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(DynamicInstance { keyframes })
+}
+
+fn parse_instance_keyframes(reader: &mut Reader<&[u8]>) -> Result<Vec<Keyframe<InstanceKeyframeValue>>> {
+    let mut keyframes = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"keyframe" => {
+                let t = get_attr(e, "t")
+                    .unwrap_or_else(|| "0.0".to_string())
+                    .parse::<f32>()
+                    .unwrap_or(0.0);
+                let kf = parse_instance_keyframe_body(reader, t)?;
+                keyframes.push(kf);
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"keyframes" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in instance keyframes: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(keyframes)
+}
+
+fn parse_instance_keyframe_body(
+    reader: &mut Reader<&[u8]>,
+    t: f32,
+) -> Result<Keyframe<InstanceKeyframeValue>> {
+    let mut translation = None;
+    let mut rotation = None;
+    let mut scale = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"translation" => {
+                    translation = Some(parse_nested_point(reader, b"translation")?);
+                }
+                b"rotation" => {
+                    let units = get_attr(e, "units").unwrap_or_else(|| "degrees".to_string());
+                    let order = get_attr(e, "rotationorder").unwrap_or_else(|| "xyz".to_string());
+                    let angles = parse_nested_triple(reader, b"rotation")?;
+                    rotation = Some(RotationSpec {
+                        angles,
+                        degrees: units == "degrees",
+                        order,
+                    });
+                }
+                b"scale" => {
+                    scale = Some(parse_nested_triple(reader, b"scale")?);
+                }
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"keyframe" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in instance keyframe: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(Keyframe {
+        t,
+        value: InstanceKeyframeValue {
+            translation,
+            rotation,
+            scale,
+        },
+    })
+}
+
+fn parse_light_keyframes(reader: &mut Reader<&[u8]>) -> Result<Vec<Keyframe<LightKeyframeValue>>> {
+    let mut keyframes = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"keyframe" => {
+                let t = get_attr(e, "t")
+                    .unwrap_or_else(|| "0.0".to_string())
+                    .parse::<f32>()
+                    .unwrap_or(0.0);
+                let kf = parse_light_keyframe_body(reader, t)?;
+                keyframes.push(kf);
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"keyframes" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in light keyframes: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(keyframes)
+}
+
+fn parse_light_keyframe_body(
+    reader: &mut Reader<&[u8]>,
+    t: f32,
+) -> Result<Keyframe<LightKeyframeValue>> {
+    let mut position = None;
+    let mut direction = None;
+    let mut intensity = None;
+    let mut color = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"position" => {
+                    position = Some(parse_nested_point(reader, b"position")?);
+                }
+                b"direction" => {
+                    direction = Some(parse_nested_point(reader, b"direction")?);
+                }
+                b"intensity" => {
+                    intensity = Some(read_text_f32(reader)?);
+                }
+                b"color" => {
+                    let c = parse_color_rgb(reader, b"color")?;
+                    color = Some(ColorRgb { r: c[0], g: c[1], b: c[2] });
+                }
+                _ => skip_element(reader)?,
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"keyframe" => break,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow::anyhow!("XML error in light keyframe: {}", e)),
+            _ => {}
+        }
+    }
+
+    Ok(Keyframe {
+        t,
+        value: LightKeyframeValue {
+            position,
+            direction,
+            intensity,
+            color,
+        },
+    })
 }
 

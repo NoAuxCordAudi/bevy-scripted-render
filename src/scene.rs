@@ -9,6 +9,24 @@ use crate::glist::{AreaShape, ColorRgb, GeometryList, LightDef, LightKind, Rotat
 #[derive(Component)]
 pub struct GroundPlaneMarker;
 
+/// Marker component for the main camera entity.
+#[derive(Component)]
+pub struct MainCamera;
+
+/// Marker component for dynamic (animated) object instances.
+#[derive(Component)]
+pub struct DynamicInstanceMarker {
+    pub object_index: usize,
+    pub dynamic_instance_index: usize,
+}
+
+/// Marker component for dynamic (animated) lights.
+#[derive(Component)]
+pub struct DynamicLightMarker {
+    pub light_index: usize,
+    pub material_handle: Option<Handle<StandardMaterial>>,
+}
+
 /// Color palette for material IDs
 const PALETTE: &[Color] = &[
     Color::srgb(0.5, 0.5, 0.5), // 0: gray (ground)
@@ -32,6 +50,11 @@ pub fn zup_to_yup(p: [f32; 3]) -> Vec3 {
     Vec3::new(p[0], p[2], -p[1])
 }
 
+/// Convert a RotationSpec to a quaternion (public for use in keyframe interpolation).
+pub fn convert_rotation_to_quat(rot: &RotationSpec) -> Quat {
+    convert_rotation_angles(rot)
+}
+
 /// Info returned by build_scene
 pub struct SceneInfo {
     pub pending_assets: Vec<UntypedHandle>,
@@ -48,7 +71,7 @@ pub fn build_scene(
 ) -> SceneInfo {
     let mut pending_assets: Vec<UntypedHandle> = Vec::new();
 
-    for obj in &glist.objects {
+    for (obj_idx, obj) in glist.objects.iter().enumerate() {
         if !obj.enabled {
             continue;
         }
@@ -64,6 +87,19 @@ pub fn build_scene(
                     commands.spawn((
                         SceneRoot(scene_handle.clone()),
                         instance_transform,
+                    ));
+                }
+
+                // Dynamic instances for GLB
+                for (di_idx, _di) in obj.dynamic_instances.iter().enumerate() {
+                    let instance_transform = Transform::IDENTITY;
+                    commands.spawn((
+                        SceneRoot(scene_handle.clone()),
+                        instance_transform,
+                        DynamicInstanceMarker {
+                            object_index: obj_idx,
+                            dynamic_instance_index: di_idx,
+                        },
                     ));
                 }
             }
@@ -93,6 +129,27 @@ pub fn build_scene(
                         entity.insert(GroundPlaneMarker);
                     }
                 }
+
+                // Dynamic instances for primitive shapes
+                for (di_idx, _di) in obj.dynamic_instances.iter().enumerate() {
+                    let (mesh, base_transform) = shape_to_mesh(&obj.base_geometry, meshes);
+                    // Start at identity, will be updated each frame
+                    let final_transform = base_transform;
+
+                    let mut entity = commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        RaytracingMesh3d(mesh),
+                        MeshMaterial3d(material.clone()),
+                        final_transform,
+                        DynamicInstanceMarker {
+                            object_index: obj_idx,
+                            dynamic_instance_index: di_idx,
+                        },
+                    ));
+                    if is_ground {
+                        entity.insert(GroundPlaneMarker);
+                    }
+                }
             }
         }
     }
@@ -100,9 +157,9 @@ pub fn build_scene(
     // Lights: use GLIST-defined lights if any enabled, otherwise hardcoded defaults
     let has_enabled_lights = glist.lights.iter().any(|l| l.enabled);
     if has_enabled_lights {
-        for light_def in &glist.lights {
+        for (light_idx, light_def) in glist.lights.iter().enumerate() {
             if light_def.enabled {
-                spawn_light(light_def, commands, meshes, materials);
+                spawn_light(light_def, light_idx, commands, meshes, materials);
             }
         }
     } else {
@@ -127,6 +184,30 @@ pub fn build_scene(
     }
 }
 
+/// Compute the instance transform from an interpolated dynamic keyframe.
+/// Uses Z-up to Y-up conversion like static instances.
+pub fn compute_dynamic_instance_transform(
+    translation: Option<[f32; 3]>,
+    rotation: Option<&RotationSpec>,
+    scale: Option<[f32; 3]>,
+) -> Transform {
+    let mut transform = Transform::IDENTITY;
+
+    if let Some(s) = scale {
+        transform.scale = Vec3::new(s[0], s[2], s[1]); // swap Y/Z
+    }
+
+    if let Some(rot) = rotation {
+        transform.rotation = convert_rotation_angles(rot);
+    }
+
+    if let Some(t) = translation {
+        transform.translation = zup_to_yup(t);
+    }
+
+    transform
+}
+
 fn shape_matid(shape: &Shape) -> u32 {
     match shape {
         Shape::Box { matid, .. }
@@ -148,7 +229,7 @@ fn mesh_with_tangents(mesh: Mesh) -> Mesh {
     })
 }
 
-fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Mesh>, Transform) {
+pub fn shape_to_mesh(shape: &Shape, meshes: &mut ResMut<Assets<Mesh>>) -> (Handle<Mesh>, Transform) {
     match shape {
         Shape::Box { lower, upper, .. } => {
             let lower_v = zup_to_yup(*lower);
@@ -294,7 +375,7 @@ fn color_from_rgb(c: &ColorRgb) -> Color {
     Color::srgb(c.r, c.g, c.b)
 }
 
-fn emissive_light_material(
+pub fn emissive_light_material(
     color: &ColorRgb,
     intensity: f32,
     materials: &mut ResMut<Assets<StandardMaterial>>,
@@ -308,15 +389,18 @@ fn emissive_light_material(
 
 fn spawn_light(
     light_def: &LightDef,
+    light_index: usize,
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
 ) {
+    let has_keyframes = !light_def.keyframes.is_empty();
+
     match &light_def.kind {
         LightKind::Sun { direction, illuminance, color, shadows } => {
             let dir_yup = zup_to_yup(*direction).normalize_or_zero();
             let transform = Transform::IDENTITY.looking_to(dir_yup, Vec3::Y);
-            commands.spawn((
+            let mut entity = commands.spawn((
                 DirectionalLight {
                     illuminance: *illuminance,
                     color: color_from_rgb(color),
@@ -325,18 +409,30 @@ fn spawn_light(
                 },
                 transform,
             ));
+            if has_keyframes {
+                entity.insert(DynamicLightMarker {
+                    light_index,
+                    material_handle: None,
+                });
+            }
         }
         LightKind::Point { position, intensity, color, radius, .. } => {
             let pos_yup = zup_to_yup(*position);
             let r = radius.max(0.1);
             let mesh = meshes.add(mesh_with_tangents(Sphere::new(r).into()));
             let material = emissive_light_material(color, *intensity, materials);
-            commands.spawn((
+            let mut entity = commands.spawn((
                 Mesh3d(mesh.clone()),
                 RaytracingMesh3d(mesh),
-                MeshMaterial3d(material),
+                MeshMaterial3d(material.clone()),
                 Transform::from_translation(pos_yup),
             ));
+            if has_keyframes {
+                entity.insert(DynamicLightMarker {
+                    light_index,
+                    material_handle: Some(material),
+                });
+            }
         }
         LightKind::Spot {
             position, direction, intensity, color, radius, ..
@@ -351,12 +447,18 @@ fn spawn_light(
             } else {
                 Quat::IDENTITY
             };
-            commands.spawn((
+            let mut entity = commands.spawn((
                 Mesh3d(mesh.clone()),
                 RaytracingMesh3d(mesh),
-                MeshMaterial3d(material),
+                MeshMaterial3d(material.clone()),
                 Transform::from_translation(pos_yup).with_rotation(rotation),
             ));
+            if has_keyframes {
+                entity.insert(DynamicLightMarker {
+                    light_index,
+                    material_handle: Some(material),
+                });
+            }
         }
         LightKind::Ambient { .. } => {
             warn!("Ambient light ignored: not supported by Solari pathtracer. Use directional or emissive area lights.");
@@ -370,12 +472,18 @@ fn spawn_light(
                 AreaShape::Sphere { radius } => {
                     let r = radius.max(0.1);
                     let mesh = meshes.add(mesh_with_tangents(Sphere::new(r).into()));
-                    commands.spawn((
+                    let mut entity = commands.spawn((
                         Mesh3d(mesh.clone()),
                         RaytracingMesh3d(mesh),
-                        MeshMaterial3d(material),
+                        MeshMaterial3d(material.clone()),
                         Transform::from_translation(pos_yup),
                     ));
+                    if has_keyframes {
+                        entity.insert(DynamicLightMarker {
+                            light_index,
+                            material_handle: Some(material),
+                        });
+                    }
                 }
                 AreaShape::Disk { radius } => {
                     let r = radius.max(0.1);
@@ -385,12 +493,18 @@ fn spawn_light(
                     } else {
                         Quat::IDENTITY
                     };
-                    commands.spawn((
+                    let mut entity = commands.spawn((
                         Mesh3d(mesh.clone()),
                         RaytracingMesh3d(mesh),
-                        MeshMaterial3d(material),
+                        MeshMaterial3d(material.clone()),
                         Transform::from_translation(pos_yup).with_rotation(rotation),
                     ));
+                    if has_keyframes {
+                        entity.insert(DynamicLightMarker {
+                            light_index,
+                            material_handle: Some(material),
+                        });
+                    }
                 }
                 AreaShape::Rectangle { width, height } => {
                     let mesh = meshes.add(mesh_with_tangents(Rectangle::new(*width, *height).into()));
@@ -399,12 +513,18 @@ fn spawn_light(
                     } else {
                         Quat::IDENTITY
                     };
-                    commands.spawn((
+                    let mut entity = commands.spawn((
                         Mesh3d(mesh.clone()),
                         RaytracingMesh3d(mesh),
-                        MeshMaterial3d(material),
+                        MeshMaterial3d(material.clone()),
                         Transform::from_translation(pos_yup).with_rotation(rotation),
                     ));
+                    if has_keyframes {
+                        entity.insert(DynamicLightMarker {
+                            light_index,
+                            material_handle: Some(material),
+                        });
+                    }
                 }
             }
         }

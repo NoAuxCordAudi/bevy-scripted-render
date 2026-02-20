@@ -37,6 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   vulkan-tools \
   libegl1 \
   libxext6 \
+  ffmpeg \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Configure NVIDIA Vulkan ICD so the Vulkan loader can discover the GPU.
