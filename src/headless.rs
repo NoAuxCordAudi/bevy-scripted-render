@@ -428,10 +428,11 @@ pub(crate) fn receive_and_save_frame(
 
 fn save_png(data: &[u8], width: u32, height: u32, path: &str) {
     let mut pixel_data = data.to_vec();
-    let total = remove_fireflies(&mut pixel_data, width, height);
-    if total > 0 {
-        println!("Firefly filter: removed {} bright outlier pixels", total);
-    }
+    // TODO: this is a bandaid, lets try to fix the root cause
+    //let total = remove_fireflies(&mut pixel_data, width, height);
+    //if total > 0 {
+    //    println!("Firefly filter: removed {} bright outlier pixels", total);
+    //}
     let img: image::RgbaImage =
         image::ImageBuffer::from_raw(width, height, pixel_data).expect("Invalid image buffer");
     img.save(path).expect("Failed to save PNG");
